@@ -7,6 +7,7 @@ from src.video_handler import VideoHandler
 from src.color_based_ball_detector import ColorBasedBallDetector
 from src.neural_network.neural_network_ball_detector import NeuralNetworkBallDetector
 from src.table_top_view import table_top_view
+from src.pocket_manager import PocketManager
 
 # Adjust this to change the video speed
 _video_speed = 1.0
@@ -14,10 +15,13 @@ _display_scale = 0.45
 
 SHOW_ORIGINAL = False
 SHOW_PROCESSED = True
-SHOW_table_detect = False
+SHOW_table_detect = True
 
 ENABLE_COLOR_DETECTOR = False
 ENABLE_NEURAL_DETECTOR = True
+
+ENABLE_POCKET_DETECTOR = True
+SHOW_POCKET_DEBUG = True   # extra window: dark mask + search windows of the pocket detector for testing multiple pockets(work in progress)!!!
 
 MODEL_PATH = "src/neural_network/v1.pt"
 NN_CONF_THRESHOLD = 0.30
@@ -64,6 +68,7 @@ def main():
             model_path=MODEL_PATH,
             conf_threshold=NN_CONF_THRESHOLD
         )
+        pocket_manager = PocketManager() if ENABLE_POCKET_DETECTOR else None
 
         with VideoHandler(video_to_process) as video:
             print(f"Video paramaters: {video.width}x{video.height}, FPS: {video.fps}")
@@ -86,6 +91,11 @@ def main():
                 mask = cv2.cvtColor(combined_overlay, cv2.COLOR_BGR2GRAY) > 0
                 processed_frame = table_frame.copy()
                 processed_frame[mask] = combined_overlay[mask]
+
+                if pocket_manager is not None:
+                    # detection runs on the clean table view, drawing only on copies
+                    pocket_manager.update(table_frame)
+                    pocket_manager.draw(processed_frame)
                 # == END OF MAIN PROCESSING ==
 
                 # Display selected windows
@@ -93,7 +103,13 @@ def main():
                     cv2.imshow("Snooker Video (Original)", scale_frame(frame, _display_scale))
 
                 if SHOW_table_detect:
-                    cv2.imshow("Snooker Video (Table Detection)", scale_frame(table_frame, _display_scale))
+                    table_view = table_frame.copy()
+                    if pocket_manager is not None:
+                        pocket_manager.draw(table_view)
+                    cv2.imshow("Snooker Video (Table Detection)", scale_frame(table_view, _display_scale))
+
+                if SHOW_POCKET_DEBUG and pocket_manager is not None:
+                    cv2.imshow("Snooker Video (Pocket Debug)", scale_frame(pocket_manager.debug_view(table_frame), _display_scale))
 
                 if SHOW_PROCESSED:
                     cv2.imshow("Snooker Video (Processed)", scale_frame(processed_frame, _display_scale))
