@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 
+SHOW_CLOTH_DEBUG = False
 
 class ColorBasedBallDetector:
     def __init__(self):
@@ -63,7 +64,8 @@ class ColorBasedBallDetector:
         cloth = cv2.inRange(hsv, self.cloth_lower, self.cloth_upper)
         cloth = cv2.morphologyEx(cloth, cv2.MORPH_OPEN, self.kernel)
         cloth = cv2.morphologyEx(cloth, cv2.MORPH_CLOSE, self.kernel)
-        cv2.imshow("cloth", cloth)
+        if SHOW_CLOTH_DEBUG:
+            cv2.imshow("cloth", cloth)
 
         contours, _ = cv2.findContours(cloth, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
