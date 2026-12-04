@@ -11,9 +11,9 @@ from src.pocket_manager import PocketManager
 from src.Pocket_event_detector import  PocketEventDetector
 
 # Adjust this to change the video speed
-_skip_frames = 5  # Number of frames to skip for faster processing (1 = no skipping, 2 = process every other frame, etc.)
-_video_speed = 1.0
-_display_scale = 0.45
+_skip_frames = 1  # Number of frames to skip for faster processing (1 = no skipping, 2 = process every other frame, etc.)
+_video_speed = 1.00
+_display_scale = 0.40
 
 #Pot detection settings
 _message_seconds = 2.0
@@ -21,7 +21,7 @@ _message_seconds = 2.0
 SHOW_ORIGINAL = False
 SHOW_table_detect = True
 
-ENABLE_COLOR_DETECTOR = True
+ENABLE_COLOR_DETECTOR = False
 ENABLE_NEURAL_DETECTOR = True  # (needs ENABLE_POCKET_DETECTOR = True) for pot detection
 
 ENABLE_POCKET_DETECTOR = True

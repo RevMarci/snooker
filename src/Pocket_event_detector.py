@@ -14,6 +14,7 @@ MIN_HITS = 3           # min number of frames a ball must have been seen (filter
 
 MAX_MESSAGES = 4       # max number of messages shown at once per detector
 TEXT_COLOR = (0, 255, 255)
+GENERIC_LABELS = {"ball", "unknown"}
 # ---------------------------------------------------------------------------
 
 
@@ -33,7 +34,7 @@ class PotEvent:
 class _Track:
     def __init__(self, track_id, label, center):
         self.id = track_id
-        self.labels = Counter([label])
+        self.recent_labels = deque([label], maxlen=10)
         self.center = center
         self.velocity = (0.0, 0.0)
         self.hits = 1
@@ -42,7 +43,9 @@ class _Track:
 
     @property
     def label(self):
-        return self.labels.most_common(1)[0][0]
+        specific = [lbl for lbl in self.recent_labels if lbl not in GENERIC_LABELS]
+        pool = specific if specific else self.recent_labels
+        return Counter(pool).most_common(1)[0][0]
 
     def predicted(self, steps=1):
         return (self.center[0] + self.velocity[0] * steps,
@@ -55,25 +58,13 @@ class _Track:
         self.velocity = (0.5 * self.velocity[0] + 0.5 * vx, 0.5 * self.velocity[1] + 0.5 * vy)
         self.travel += math.hypot(center[0] - self.center[0], center[1] - self.center[1])
         self.center = center
-        self.labels[label] += 1
+        self.recent_labels.append(label)
         self.hits += 1
         self.missing = 0
 
 
 class PocketEventDetector:
-    """Follows the balls of ONE detector and reports when a ball falls into a pocket.
-
-    A ball "falls into a pocket" when its track disappears (not detected for MAX_MISSING
-    frames) while its last known position was next to a pocket.
-
-    The detectors give no per-ball id (class_id is only the class), so a simple
-    nearest-neighbour tracker assigns one: "ball #3", "red #2", ...
-
-    update(detections, pockets, view_width, valid) -> list of PotEvent
-        detections: [(label, (x, y)), ...] of the current frame
-        pockets:    PocketManager.pockets
-    draw(image, y) -> draws the active messages from row y, returns the next free row
-    """
+    """Follows the balls of ONE detector and reports when a ball falls into a pocket."""
 
     def __init__(self, source, fps=30.0, display_seconds=2.0):
         self.source = source
@@ -82,6 +73,12 @@ class PocketEventDetector:
         self._next_id = 1
         self.frame = 0
         self.messages = deque(maxlen=MAX_MESSAGES)   # (text, expire_frame)
+
+    @staticmethod
+    def _compatible_labels(track_label: str, det_label: str) -> bool:
+        if track_label in GENERIC_LABELS or det_label in GENERIC_LABELS:
+            return True
+        return track_label == det_label
 
     # -- tracking -------------------------------------------------------
     def update(self, detections, pockets, view_width, valid=True):
@@ -93,7 +90,9 @@ class PocketEventDetector:
         pairs = []
         for ti, t in enumerate(self.tracks):
             px, py = t.predicted(t.missing + 1)
-            for di, (_, (cx, cy)) in enumerate(detections):
+            for di, (det_label, (cx, cy)) in enumerate(detections):
+                if not self._compatible_labels(t.label, det_label):
+                    continue
                 d = math.hypot(cx - px, cy - py)
                 if d <= gate:
                     pairs.append((d, ti, di))
