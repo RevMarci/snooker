@@ -9,6 +9,7 @@ from src.neural_network.neural_network_ball_detector import NeuralNetworkBallDet
 from src.table_top_view import table_top_view
 from src.pocket_manager import PocketManager
 from src.Pocket_event_detector import  PocketEventDetector
+from src.pot_score_tracker import PotScoreTracker
 
 # Adjust this to change the video speed
 _skip_frames = 1  # Number of frames to skip for faster processing (1 = no skipping, 2 = process every other frame, etc.)
@@ -75,6 +76,9 @@ def main():
 
     print(f"\n> Video selected for processing: {video_to_process}\n")
     
+    # level 0 scoring: one tracker per ball detector (filled below)
+    score_trackers = {}
+
     # Process the video
     try:
         color_based_detector = ColorBasedBallDetector()
@@ -92,8 +96,10 @@ def main():
             if ENABLE_POT_DETECTION and pocket_manager is not None:
                 if ENABLE_NEURAL_DETECTOR:
                     pot_detectors["nn"] = PocketEventDetector("NN", video.fps, POT_MESSAGE_SECONDS)
+                    score_trackers["nn"] = PotScoreTracker("NN")
                 if ENABLE_COLOR_DETECTOR:
                     pot_detectors["color"] = PocketEventDetector("COLOR", video.fps, POT_MESSAGE_SECONDS)
+                    score_trackers["color"] = PotScoreTracker("COLOR")
             
             for frame_index, frame in enumerate(video.frames()):
                 if frame_index % _skip_frames != 0:
@@ -126,17 +132,23 @@ def main():
                     if pot_detectors:
                         view_w = table_frame.shape[1]
                         table_found = table_frame.mean() >= 5   # black until the table is found
+                        video_time = frame_index / video.fps    # seconds from the start of the clip
                         if "nn" in pot_detectors:
                             dets = [(d.label, d.center) for d in neural_network_detector.last_detections]
-                            pot_detectors["nn"].update(dets, pocket_manager.pockets, view_w, table_found)
+                            events = pot_detectors["nn"].update(dets, pocket_manager.pockets, view_w, table_found)
+                            score_trackers["nn"].add(events, video_time)
                             if neural_frame is not None:
                                 pot_detectors["nn"].draw(neural_frame, 60)
+                                score_trackers["nn"].draw(neural_frame)
 
                         if "color" in pot_detectors:
-                            dets = [(name, center) for name, center, _ in color_based_detector.detections]
-                            pot_detectors["color"].update(dets, pocket_manager.pockets, view_w, table_found)
+                            # a ball without a recognised colour yet comes as None -> "unknown"
+                            dets = [(name or "unknown", center) for name, center, _ in color_based_detector.detections]
+                            events = pot_detectors["color"].update(dets, pocket_manager.pockets, view_w, table_found)
+                            score_trackers["color"].add(events, video_time)
                             if color_frame is not None:
                                 pot_detectors["color"].draw(color_frame, 60)
+                                score_trackers["color"].draw(color_frame)
                 # == END OF MAIN PROCESSING ==
 
                 # Display selected windows
@@ -150,6 +162,9 @@ def main():
                         msg_y = 60
                         for pot_detector in pot_detectors.values():
                             msg_y = pot_detector.draw(table_view, msg_y)
+                        score_y = 10
+                        for tracker in score_trackers.values():
+                            score_y = tracker.draw(table_view, score_y)
                     cv2.imshow("Snooker Video (Table Detection)", scale_frame(table_view, _display_scale))
 
                 if SHOW_POCKET_DEBUG and pocket_manager is not None:
@@ -171,6 +186,10 @@ def main():
     finally:
         cv2.destroyAllWindows()
     
+    # summary of the whole clip (level 0: sum of the potted balls' values)
+    for tracker in score_trackers.values():
+        print("\n" + tracker.summary_text())
+
     print("\nProgram completed.")
 
 def scale_frame(img, scale):
