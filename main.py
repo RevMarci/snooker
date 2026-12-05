@@ -11,26 +11,34 @@ from src.pocket_manager import PocketManager
 from src.Pocket_event_detector import  PocketEventDetector
 
 # Adjust this to change the video speed
-_video_speed = 10.0
-_display_scale = 0.45
+_skip_frames = 1  # Number of frames to skip for faster processing (1 = no skipping, 2 = process every other frame, etc.)
+_video_speed = 1.00
+_display_scale = 0.40
 
 #Pot detection settings
 _message_seconds = 2.0
 
 SHOW_ORIGINAL = False
-SHOW_PROCESSED = True
-SHOW_table_detect = True
+SHOW_table_detect = False
 
 ENABLE_COLOR_DETECTOR = True
-ENABLE_NEURAL_DETECTOR = False  # (needs ENABLE_POCKET_DETECTOR = True) to work, otherwise it will be ignored
+ENABLE_NEURAL_DETECTOR = True  # (needs ENABLE_POCKET_DETECTOR = True) for pot detection
 
 ENABLE_POCKET_DETECTOR = True
 ENABLE_POT_DETECTION = True # (needs ENABLE_POCKET_DETECTOR = True) to work, otherwise it will be ignored
 POT_MESSAGE_SECONDS = _message_seconds
-SHOW_POCKET_DEBUG = True   # extra window: dark mask + search windows of the pocket detector for testing multiple pockets(work in progress)!!!
+SHOW_POCKET_DEBUG = False   # extra window: dark mask + search windows of the pocket detector for testing multiple pockets(work in progress)!!!
 
 MODEL_PATH = "src/neural_network/v1.pt"
 NN_CONF_THRESHOLD = 0.30
+
+
+def apply_overlay(base_frame, overlay):
+    result = base_frame.copy()
+    mask = cv2.cvtColor(overlay, cv2.COLOR_BGR2GRAY) > 0
+    result[mask] = overlay[mask]
+    return result
+
 
 def main():
     print("Run snooker detection...\n")
@@ -88,28 +96,32 @@ def main():
                     pot_detectors["color"] = PocketEventDetector("COLOR", video.fps, POT_MESSAGE_SECONDS)
             
             for frame_index, frame in enumerate(video.frames()):
+                if frame_index % _skip_frames != 0:
+                    continue
+
                 # Frame correction
                 table_frame = table_top_view(frame)
                 
                 # == MAIN PROCESSING ==
-                combined_overlay = np.zeros_like(table_frame)
+                color_frame = None
+                neural_frame = None
 
                 if ENABLE_COLOR_DETECTOR:
                     overlay_color = color_based_detector.process_frame(table_frame)
-                    combined_overlay = cv2.add(combined_overlay, overlay_color)
+                    color_frame = apply_overlay(table_frame, overlay_color)
 
                 if ENABLE_NEURAL_DETECTOR:
                     overlay_neural = neural_network_detector.process_frame(table_frame)
-                    combined_overlay = cv2.add(combined_overlay, overlay_neural)
-
-                mask = cv2.cvtColor(combined_overlay, cv2.COLOR_BGR2GRAY) > 0
-                processed_frame = table_frame.copy()
-                processed_frame[mask] = combined_overlay[mask]
+                    neural_frame = apply_overlay(table_frame, overlay_neural)
 
                 if pocket_manager is not None:
                     # detection runs on the clean table view, drawing only on copies
                     pocket_manager.update(table_frame)
-                    pocket_manager.draw(processed_frame)
+
+                    if color_frame is not None:
+                        pocket_manager.draw(color_frame)
+                    if neural_frame is not None:
+                        pocket_manager.draw(neural_frame)
 
                     if pot_detectors:
                         view_w = table_frame.shape[1]
@@ -117,13 +129,14 @@ def main():
                         if "nn" in pot_detectors:
                             dets = [(d.label, d.center) for d in neural_network_detector.last_detections]
                             pot_detectors["nn"].update(dets, pocket_manager.pockets, view_w, table_found)
+                            if neural_frame is not None:
+                                pot_detectors["nn"].draw(neural_frame, 60)
+
                         if "color" in pot_detectors:
                             dets = [(name, center) for name, center, _ in color_based_detector.detections]
                             pot_detectors["color"].update(dets, pocket_manager.pockets, view_w, table_found)
-
-                        msg_y = 60
-                        for pot_detector in pot_detectors.values():
-                            msg_y = pot_detector.draw(processed_frame, msg_y)
+                            if color_frame is not None:
+                                pot_detectors["color"].draw(color_frame, 60)
                 # == END OF MAIN PROCESSING ==
 
                 # Display selected windows
@@ -142,8 +155,11 @@ def main():
                 if SHOW_POCKET_DEBUG and pocket_manager is not None:
                     cv2.imshow("Snooker Video (Pocket Debug)", scale_frame(pocket_manager.debug_view(table_frame), _display_scale))
 
-                if SHOW_PROCESSED:
-                    cv2.imshow("Snooker Video (Processed)", scale_frame(processed_frame, _display_scale))
+                if ENABLE_COLOR_DETECTOR and color_frame is not None:
+                    cv2.imshow("Snooker Video (Color Detection)", scale_frame(color_frame, _display_scale))
+
+                if ENABLE_NEURAL_DETECTOR and neural_frame is not None:
+                    cv2.imshow("Snooker Video (Neural Network)", scale_frame(neural_frame, _display_scale))
 
                 # Escape key: Q
                 if cv2.waitKey(int(1000 / video.fps / _video_speed)) & 0xFF == ord('q'):
