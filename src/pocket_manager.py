@@ -100,21 +100,32 @@ class PocketManager:
         return (max(0, int(ex) - self.roi_half), max(0, int(ey) - self.roi_half),
                 min(w, int(ex) + self.roi_half), min(h, int(ey) + self.roi_half))
 
-    def _dark_mask(self, v_channel):
-        h, w = v_channel.shape
-        # brightness of the cloth: median of the central part of the view
-        ref = float(np.median(v_channel[h // 3: 2 * h // 3, w // 4: 3 * w // 4]))
+    def _threshold(self, frame):
+        """Dark limit from the brightness of the cloth (centre of the view, every 4th pixel).
+        The V channel of HSV is simply the max of B, G, R."""
+        h, w = frame.shape[:2]
+        centre = frame[h // 3: 2 * h // 3: 4, w // 4: 3 * w // 4: 4]
+        ref = float(np.median(centre.max(axis=2)))
         thr = min(DARK_MAX, max(DARK_MIN, DARK_RATIO * ref))
         self.last_threshold = thr
-        return (v_channel < thr).astype(np.uint8) * 255
+        return thr
 
-    def _detect_one(self, dark_full, pocket):
-        h, w = dark_full.shape
-        x0, y0, x1, y1 = self._roi(pocket, h, w)
+    def _roi_value(self, frame, roi):
+        """Blurred V channel of one search window only (not of the whole frame)."""
+        h, w = frame.shape[:2]
+        x0, y0, x1, y1 = roi
+        e = 3   # extra border so the blur at the window edge sees the real neighbours
+        ex0, ey0, ex1, ey1 = max(0, x0 - e), max(0, y0 - e), min(w, x1 + e), min(h, y1 + e)
+        blurred = cv2.GaussianBlur(frame[ey0:ey1, ex0:ex1], (5, 5), 0)
+        v = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)[:, :, 2]
+        return v[y0 - ey0: y1 - ey0, x0 - ex0: x1 - ex0]
+
+    def _detect_one(self, v_roi, thr, roi, pocket, h, w):
+        x0, y0, x1, y1 = roi
         if x1 - x0 < 5 or y1 - y0 < 5:
             return None
 
-        dark = dark_full[y0:y1, x0:x1]
+        dark = (v_roi < thr).astype(np.uint8) * 255
         if dark.mean() / 255.0 > MAX_DARK_FRACTION:
             return None
 
@@ -153,17 +164,17 @@ class PocketManager:
             self._build_layout(h, w)
 
         # table_top_view returns a black image until the table is found
-        if table_frame.mean() < 5:
+        if table_frame[::16, ::16].mean() < 5:     # sub-sampled: the full mean() costs ~2 ms
             for p in self.pockets:
                 p.push(None)
             return self.pockets
 
-        blurred = cv2.GaussianBlur(table_frame, (5, 5), 0)
-        v = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)[:, :, 2]
-        dark_full = self._dark_mask(v)
-
+        # Only the 6 small search windows are processed, not the whole 960x1677 frame.
+        thr = self._threshold(table_frame)
         for p in self.pockets:
-            p.push(self._detect_one(dark_full, p))
+            roi = self._roi(p, h, w)
+            v_roi = self._roi_value(table_frame, roi)
+            p.push(self._detect_one(v_roi, thr, roi, p, h, w))
         return self.pockets
 
     # -- visualisation --------------------------------------------------
@@ -188,8 +199,8 @@ class PocketManager:
 
         n_found = sum(p.found for p in self.pockets)
         color = COLOR_FOUND if n_found == len(self.pockets) else COLOR_MISSING
-        #cv2.putText(image, f"Pockets: {n_found}/{len(self.pockets)}", (10, 28),
-                   # cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        cv2.putText(image, f"Pockets: {n_found}/{len(self.pockets)}", (10, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
         return image
 
     def debug_view(self, table_frame):
@@ -198,7 +209,7 @@ class PocketManager:
         if self._shape != (h, w):
             self._build_layout(h, w)
         v = cv2.cvtColor(cv2.GaussianBlur(table_frame, (5, 5), 0), cv2.COLOR_BGR2HSV)[:, :, 2]
-        dark = self._dark_mask(v)
+        dark = (v < self._threshold(table_frame)).astype(np.uint8) * 255
         view = cv2.cvtColor(dark, cv2.COLOR_GRAY2BGR)
         for p in self.pockets:
             x0, y0, x1, y1 = self._roi(p, h, w)

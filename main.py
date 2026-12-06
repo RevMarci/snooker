@@ -1,4 +1,6 @@
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 from src.youtube_clip_downloader import YouTubeClipDownloader
@@ -30,15 +32,64 @@ ENABLE_POT_DETECTION = True # (needs ENABLE_POCKET_DETECTOR = True) to work, oth
 POT_MESSAGE_SECONDS = _message_seconds
 SHOW_POCKET_DEBUG = False   # extra window: dark mask + search windows of the pocket detector for testing multiple pockets(work in progress)!!!
 
+# Performance
+PROFILE = False        # print the average time of every stage in the console
+PROFILE_EVERY = 60    # ... every this many processed frames
+PARALLEL_NN = True    # run the neural network in a worker thread while the colour detector works
+
 MODEL_PATH = "src/neural_network/v1.pt"
 NN_CONF_THRESHOLD = 0.30
 
 
 def apply_overlay(base_frame, overlay):
+    """Draws every non-black pixel of the overlay onto a copy of the frame (cv2.copyTo is ~6x
+    faster than the numpy boolean-mask assignment and gives the same image)."""
     result = base_frame.copy()
-    mask = cv2.cvtColor(overlay, cv2.COLOR_BGR2GRAY) > 0
-    result[mask] = overlay[mask]
+    mask = cv2.cvtColor(overlay, cv2.COLOR_BGR2GRAY)
+    cv2.copyTo(overlay, mask, result)
     return result
+
+
+class StageTimer:
+    """Average time of every stage of the main loop, printed every `every` frames."""
+
+    def __init__(self, enabled=True, every=60):
+        self.enabled = enabled
+        self.every = every
+        self.totals = {}
+        self.count = 0
+        self.last_end = None
+        self.window_start = None
+        self._t = None
+
+    def begin(self):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        if self.window_start is None:
+            self.window_start = now
+        if self.last_end is not None:
+            self.totals["decode"] = self.totals.get("decode", 0.0) + (now - self.last_end) * 1000
+        self._t = now
+
+    def lap(self, name):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        self.totals[name] = self.totals.get(name, 0.0) + (now - self._t) * 1000
+        self._t = now
+
+    def end(self):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        self.last_end = now
+        self.count += 1
+        if self.count >= self.every:
+            fps = self.count / (now - self.window_start)
+            parts = " | ".join(f"{k} {v / self.count:.1f}" for k, v in self.totals.items())
+            print(f"[perf] {fps:.1f} fps  (avg ms per frame)  {parts}")
+            self.totals, self.count, self.window_start = {}, 0, now
 
 
 def main():
@@ -78,9 +129,21 @@ def main():
     
     # level 0 scoring: one tracker per ball detector (filled below)
     score_trackers = {}
+    nn_executor = None
 
     # Process the video
     try:
+        if ENABLE_NEURAL_DETECTOR:
+            try:
+                import torch
+                device = f"CUDA ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else "CPU only"
+                print(f"Neural network runs on: {device}")
+            except Exception:
+                pass
+
+        if ENABLE_NEURAL_DETECTOR and PARALLEL_NN:
+            nn_executor = ThreadPoolExecutor(max_workers=1)
+
         color_based_detector = ColorBasedBallDetector()
         neural_network_detector = NeuralNetworkBallDetector(
             model_path=MODEL_PATH,
@@ -101,29 +164,52 @@ def main():
                     pot_detectors["color"] = PocketEventDetector("COLOR", video.fps, POT_MESSAGE_SECONDS)
                     score_trackers["color"] = PotScoreTracker("COLOR")
             
+            timer = StageTimer(PROFILE, PROFILE_EVERY)
+
+            # real-time pacing: the wait after a frame is what is left of its time slot,
+            # not a fixed extra delay on top of the processing time
+            frame_period = _skip_frames / (video.fps * _video_speed)
+            next_frame_time = time.perf_counter()
+
             for frame_index, frame in enumerate(video.frames()):
                 if frame_index % _skip_frames != 0:
                     continue
 
+                timer.begin()
+
                 # Frame correction
                 table_frame = table_top_view(frame)
+                timer.lap("warp")
                 
                 # == MAIN PROCESSING ==
                 color_frame = None
                 neural_frame = None
 
+                # the neural network starts first and works in the background ...
+                nn_future = None
+                if ENABLE_NEURAL_DETECTOR and nn_executor is not None:
+                    nn_future = nn_executor.submit(neural_network_detector.process_frame, table_frame)
+
+                # ... while the main thread does the colour detector and the pocket search
                 if ENABLE_COLOR_DETECTOR:
                     overlay_color = color_based_detector.process_frame(table_frame)
                     color_frame = apply_overlay(table_frame, overlay_color)
-
-                if ENABLE_NEURAL_DETECTOR:
-                    overlay_neural = neural_network_detector.process_frame(table_frame)
-                    neural_frame = apply_overlay(table_frame, overlay_neural)
+                    timer.lap("color")
 
                 if pocket_manager is not None:
                     # detection runs on the clean table view, drawing only on copies
                     pocket_manager.update(table_frame)
+                    timer.lap("pockets")
 
+                if ENABLE_NEURAL_DETECTOR:
+                    if nn_future is not None:
+                        overlay_neural = nn_future.result()      # only waits for what is left of it
+                    else:
+                        overlay_neural = neural_network_detector.process_frame(table_frame)
+                    neural_frame = apply_overlay(table_frame, overlay_neural)
+                    timer.lap("nn(wait)" if nn_future is not None else "nn")
+
+                if pocket_manager is not None:
                     if color_frame is not None:
                         pocket_manager.draw(color_frame)
                     if neural_frame is not None:
@@ -131,7 +217,7 @@ def main():
 
                     if pot_detectors:
                         view_w = table_frame.shape[1]
-                        table_found = table_frame.mean() >= 5   # black until the table is found
+                        table_found = table_frame[::16, ::16].mean() >= 5   # black until the table is found
                         video_time = frame_index / video.fps    # seconds from the start of the clip
                         if "nn" in pot_detectors:
                             dets = [(d.label, d.center) for d in neural_network_detector.last_detections]
@@ -150,6 +236,7 @@ def main():
                                 pot_detectors["color"].draw(color_frame, 60)
                                 score_trackers["color"].draw(color_frame)
                 # == END OF MAIN PROCESSING ==
+                timer.lap("pots")
 
                 # Display selected windows
                 if SHOW_ORIGINAL:
@@ -176,14 +263,26 @@ def main():
                 if ENABLE_NEURAL_DETECTOR and neural_frame is not None:
                     cv2.imshow("Snooker Video (Neural Network)", scale_frame(neural_frame, _display_scale))
 
+                timer.lap("draw+show")
+
                 # Escape key: Q
-                if cv2.waitKey(int(1000 / video.fps / _video_speed)) & 0xFF == ord('q'):
+                next_frame_time += frame_period
+                now = time.perf_counter()
+                if now - next_frame_time > 0.5:
+                    next_frame_time = now       # far behind: do not sprint to catch up
+                wait_ms = max(1, int((next_frame_time - now) * 1000))
+                key = cv2.waitKey(wait_ms) & 0xFF
+                timer.lap("wait")
+                timer.end()
+                if key == ord('q'):
                     print("Video playback interrupted by user.")
                     break
                     
     except Exception as e:
         print(f"Error: {e}")
     finally:
+        if nn_executor is not None:
+            nn_executor.shutdown(wait=False)
         cv2.destroyAllWindows()
     
     # summary of the whole clip (level 0: sum of the potted balls' values)
