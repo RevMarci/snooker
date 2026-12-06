@@ -41,7 +41,7 @@ PROFILE_EVERY = 60    # ... every this many processed frames
 PARALLEL_NN = True    # run the neural network in a worker thread while the colour detector works
 
 MODEL_PATH = "src/neural_network/v1.pt"
-NN_CONF_THRESHOLD = 0.30
+NN_CONF_THRESHOLD = 0.55
 
 
 def apply_overlay(base_frame, overlay):
