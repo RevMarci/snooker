@@ -13,6 +13,8 @@ LABEL_MISMATCH_COST = 0.5  # a different colour is a penalty (x gate), NOT a rea
 MOVING_VOTE = 0.15     # weight of a colour seen while the ball moves fast (motion blur mixes the
                        # ball with the cloth and the colour comes out wrong, e.g. red -> brown)
 
+MOVE_SPEED = 0.005    # a ball faster than this (per frame) counts as moving (for the shot detection)
+
 POT_DISTANCE = 0.10    # a lost ball counts as potted if it vanished this close to a pocket
 MIN_TRAVEL = 0.015     # min distance a ball must have moved (filters static false detections
                        # sitting in a pocket); set to 0 to switch it off
@@ -92,6 +94,11 @@ class PocketEventDetector:
         self.frame = 0
         self.messages = deque(maxlen=MAX_MESSAGES)   # (text, expire_frame)
         self._recent_pots = []                       # (frame, pocket_name, pos)
+
+    def moving_balls(self, view_width):
+        """Number of balls that are moving right now (used to find the start and end of a shot)."""
+        return sum(1 for t in self.tracks
+                   if t.missing == 0 and t.hits >= 2 and t.speed > MOVE_SPEED * view_width)
 
     @staticmethod
     def _compatible_labels(track_label: str, det_label: str) -> bool:
