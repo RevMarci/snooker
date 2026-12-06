@@ -37,6 +37,9 @@ class ColorBasedBallDetector:
 
         self.detections = []
 
+        # Debug ablakok (Cloth mask, Ball candidates): minden képkockán rajzolják, lassítanak
+        self.show_debug_windows = True
+
         # Golyókövetés
         self.tracked_balls = []
         self.next_ball_id = 0
@@ -46,10 +49,26 @@ class ColorBasedBallDetector:
         # Szín rögzítéséhez szükséges megfigyelések
         self.color_lock_observations = 7
 
-    def _color_masks(self, hsv):
+    def _cloth_overlapping_colors(self):
+        """Colours whose HSV range can overlap the cloth range.
+
+        Only these can add pixels to the ball candidates (everything else is already
+        'not cloth'), so only these need a mask of the WHOLE image. The others are
+        evaluated inside the candidate blobs only. Same result, far fewer pixels."""
+        overlapping = []
+        for name, ranges in self.color_ranges.items():
+            for lo, hi in ranges:
+                if all(lo[k] <= self.cloth_upper[k] and hi[k] >= self.cloth_lower[k] for k in range(3)):
+                    overlapping.append(name)
+                    break
+        return overlapping
+
+    def _color_masks(self, hsv, names=None):
         masks = {}
 
         for name, ranges in self.color_ranges.items():
+            if names is not None and name not in names:
+                continue
             mask = np.zeros(hsv.shape[:2], np.uint8)
 
             for lo, hi in ranges:
@@ -59,7 +78,8 @@ class ColorBasedBallDetector:
 
         shadow_like = cv2.inRange(hsv,np.array([45, 160, 0]),np.array([75, 255, 50]))
 
-        masks["black"] = cv2.bitwise_and(masks["black"],cv2.bitwise_not(shadow_like))
+        if "black" in masks:
+            masks["black"] = cv2.bitwise_and(masks["black"],cv2.bitwise_not(shadow_like))
 
         return masks
 
@@ -83,7 +103,7 @@ class ColorBasedBallDetector:
 
             best_name, best_count = sorted_votes[0]
 
-            second_count = (sorted_votes[1][1]if len(sorted_votes) > 1else 0)
+            second_count = (sorted_votes[1][1] if len(sorted_votes) > 1 else 0)
 
             # Csak egyértelmű többség esetén rögzítjük a színt
             if best_count >= 4 and best_count - second_count >= 2:
@@ -182,7 +202,8 @@ class ColorBasedBallDetector:
 
         cloth = cv2.morphologyEx(cloth,cv2.MORPH_CLOSE,self.kernel)
 
-        cv2.imshow("Cloth mask",cv2.resize(cloth,None,fx=0.4,fy=0.4,interpolation=cv2.INTER_NEAREST))
+        if self.show_debug_windows:
+            cv2.imshow("Cloth mask",cv2.resize(cloth,None,fx=0.4,fy=0.4,interpolation=cv2.INTER_NEAREST))
 
         # 2. Asztalterület
         contours, _ = cv2.findContours(cloth,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
@@ -205,14 +226,16 @@ class ColorBasedBallDetector:
         cv2.drawContours(field,[table],-1,255,-1)
 
         # 3. Színmaszkok
-        masks = self._color_masks(hsv)
+        if not hasattr(self, "_overlap_names"):
+            self._overlap_names = self._cloth_overlapping_colors()
+        wide_masks = self._color_masks(hsv, self._overlap_names)
 
         # 4. Jelöltek
         candidates = cv2.bitwise_and(cv2.bitwise_not(cloth),field)
 
         color_candidates = np.zeros_like(cloth)
 
-        for mask in masks.values():
+        for mask in wide_masks.values():
             color_candidates = cv2.bitwise_or(color_candidates,mask)
 
         color_candidates = cv2.bitwise_and(color_candidates,field)
@@ -221,7 +244,8 @@ class ColorBasedBallDetector:
 
         candidates = cv2.morphologyEx(candidates,cv2.MORPH_OPEN,self.kernel)
 
-        cv2.imshow("Ball candidates",cv2.resize(candidates,None,fx=0.4,fy=0.4,interpolation=cv2.INTER_NEAREST))
+        if self.show_debug_windows:
+            cv2.imshow("Ball candidates",cv2.resize(candidates,None,fx=0.4,fy=0.4,interpolation=cv2.INTER_NEAREST))
 
         # 5. Kontúrok
         contours, _ = cv2.findContours(candidates,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
@@ -266,9 +290,10 @@ class ColorBasedBallDetector:
             best_name = None
             best_ratio = 0.0
 
-            for name, mask in masks.items():
+            # a színmaszkokat csak a jelölt környezetében számoljuk (azonos eredmény)
+            roi_masks = self._color_masks(hsv[y0:y0 + h, x0:x0 + w])
 
-                roi = mask[y0:y0 + h,x0:x0 + w]
+            for name, roi in roi_masks.items():
 
                 ratio = cv2.countNonZero(cv2.bitwise_and(roi, blob)) / total
 
